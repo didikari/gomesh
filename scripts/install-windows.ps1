@@ -1,18 +1,20 @@
-# GoMesh Agent Windows Installer & Service Registrar
+# GoMesh Agent Windows Installer & Interactive Session Registrar
 # Run in Administrator PowerShell:
-#   powershell -ExecutionPolicy Bypass -File install-windows.ps1 -ServerUrl "ws://<server-host>:8080/ws/agent" -Token "<token>"
+#   powershell -ExecutionPolicy Bypass -File install-windows.ps1 -ServerUrl "wss://<server-host>/ws/agent" -Token "<token>"
 
 param (
     [string]$ServerUrl = "ws://localhost:8080/ws/agent",
     [string]$Endpoints = "",
     [string]$Token = "default-token",
     [string]$Group = "Default",
-    [string]$InstallDir = "C:\Program Files\GoMesh",
+    [string]$InstallDir = "C:\ProgramData\GoMesh",
     [switch]$Uninstall
 )
 
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+$TaskName = "GoMeshAgent"
 $ServiceName = "GoMeshAgent"
-$DisplayName = "GoMesh Remote Management Agent"
 $BinaryName = "gomesh-agent.exe"
 
 # Verify Administrator Privileges
@@ -22,19 +24,33 @@ if (-not $isAdmin) {
     exit 1
 }
 
+function Stop-ExistingAgent {
+    # Stop & remove any legacy Windows Service (Session 0 blocks screen capture/input)
+    sc.exe stop $ServiceName 2>$null | Out-Null
+    sc.exe delete $ServiceName 2>$null | Out-Null
+
+    # Stop any running gomesh-agent processes so the executable can be replaced cleanly
+    Get-Process -Name "gomesh-agent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 1
+}
+
 if ($Uninstall) {
-    Write-Host "[*] Stopping and removing $ServiceName..."
-    sc.exe stop $ServiceName | Out-Null
-    Start-Sleep -Seconds 2
-    sc.exe delete $ServiceName | Out-Null
-    Write-Host "[+] $ServiceName uninstalled successfully."
+    Write-Host "[*] Stopping and removing GoMesh Agent..."
+    Stop-ExistingAgent
+    schtasks.exe /delete /tn $TaskName /f 2>$null | Out-Null
+    Remove-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" -Name $TaskName -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name $TaskName -ErrorAction SilentlyContinue
+    Write-Host "[+] GoMesh Agent uninstalled successfully."
     exit 0
 }
 
 Write-Host "=================================================" -ForegroundColor Cyan
-Write-Host "   GoMesh Windows Agent Service Installer        " -ForegroundColor Cyan
+Write-Host "   GoMesh Windows Agent Installer (Session 1)    " -ForegroundColor Cyan
 Write-Host "=================================================" -ForegroundColor Cyan
 Write-Host "Target Server : $ServerUrl"
+if ($Endpoints -ne "") {
+    Write-Host "Endpoints     : $Endpoints"
+}
 Write-Host "Install Dir   : $InstallDir"
 Write-Host "================================================="
 
@@ -47,12 +63,16 @@ $AgentPath = Join-Path $InstallDir $BinaryName
 
 # Derive HTTP URL for download
 $HttpBase = $ServerUrl -replace "^ws://", "http://" -replace "^wss://", "https://" -replace "/ws/agent$", ""
-$DownloadUrl = "$HttpBase/bin/$BinaryName?token=$Token&group=$Group"
+$EscapedToken = [uri]::EscapeDataString($Token)
+$EscapedGroup = [uri]::EscapeDataString($Group)
+$DownloadUrl = "$HttpBase/bin/$BinaryName?token=$EscapedToken&group=$EscapedGroup"
 if ($Endpoints -ne "") {
-    $DownloadUrl += "&endpoints=$Endpoints"
+    $DownloadUrl += "&endpoints=$([uri]::EscapeDataString($Endpoints))"
 } else {
-    $DownloadUrl += "&server=$ServerUrl"
+    $DownloadUrl += "&server=$([uri]::EscapeDataString($ServerUrl))"
 }
+
+Stop-ExistingAgent
 
 Write-Host "[*] Downloading agent binary from $DownloadUrl..."
 try {
@@ -67,47 +87,50 @@ try {
         Copy-Item ".\$BinaryName" $AgentPath -Force
         Write-Host "[+] Copied binary from local .\$BinaryName" -ForegroundColor Green
     } else {
-        Write-Error "[!] Agent binary not found. Please place $BinaryName in $InstallDir"
+        Write-Error "[!] Agent binary not found and download failed: $_"
         exit 1
     }
 }
 
-# Stop and remove existing service if present
-sc.exe stop $ServiceName 2>$null | Out-Null
-sc.exe delete $ServiceName 2>$null | Out-Null
-Start-Sleep -Seconds 1
+# Remove Mark-of-the-Web (Zone.Identifier) so Windows SmartScreen doesn't block background launch
+Unblock-File -Path $AgentPath -ErrorAction SilentlyContinue
 
-# Register Windows Service cleanly with sc.exe (Antivirus friendly, no packer)
-Write-Host "[*] Registering Windows Service ($ServiceName)..."
-$binPathArg = "`"$AgentPath`" -config `"$InstallDir`""
+# Build arguments list for interactive background execution (Session 1)
+$argList = @("-config", $InstallDir)
+$taskArgs = "`"$AgentPath`" -config `"$InstallDir`""
 if ($ServerUrl -ne "") {
-    $binPathArg += " -server `"$ServerUrl`""
+    $argList += @("-server", $ServerUrl)
+    $taskArgs += " -server `"$ServerUrl`""
 }
 if ($Endpoints -ne "") {
-    $binPathArg += " -endpoints `"$Endpoints`""
+    $argList += @("-endpoints", $Endpoints)
+    $taskArgs += " -endpoints `"$Endpoints`""
 }
 if ($Token -ne "") {
-    $binPathArg += " -token `"$Token`""
+    $argList += @("-token", $Token)
+    $taskArgs += " -token `"$Token`""
 }
 if ($Group -ne "") {
-    $binPathArg += " -group `"$Group`""
+    $argList += @("-group", $Group)
+    $taskArgs += " -group `"$Group`""
 }
 
-$createRes = sc.exe create $ServiceName binPath= $binPathArg start= auto DisplayName= $DisplayName
+# Register interactive logon Scheduled Task (runs in user Session 1 so Desktop Capture & Input work on Windows 11!)
+Write-Host "[*] Registering interactive Scheduled Task ($TaskName)..."
+schtasks.exe /create /tn $TaskName /tr $taskArgs /sc onlogon /rl highest /f 2>$null | Out-Null
 if ($LASTEXITCODE -ne 0) {
-    Write-Error "[!] Failed to create Windows service: $createRes"
-    exit 1
+    schtasks.exe /create /tn $TaskName /tr $taskArgs /sc onlogon /rl limited /f 2>$null | Out-Null
 }
 
-# Set service description & failure recovery actions (restart on failure)
-sc.exe description $ServiceName "GoMesh background agent for secure remote device management and telemetry."
-sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/10000/restart/60000
+# Also register HKLM Run key as resilient startup fallback across user sessions
+Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" -Name $TaskName -Value $taskArgs -ErrorAction SilentlyContinue
 
-# Start service
-Write-Host "[*] Starting $ServiceName..."
-sc.exe start $ServiceName
+# Launch immediately in the current interactive session
+Write-Host "[*] Starting GoMesh Agent in interactive background..."
+Start-Process -FilePath $AgentPath -ArgumentList $argList -WorkingDirectory $InstallDir -WindowStyle Hidden
 
 Write-Host ""
-Write-Host "[+] GoMesh Agent service is now installed and running!" -ForegroundColor Green
-Write-Host "    Service Name: $ServiceName"
-Write-Host "    Check Status: Get-Service $ServiceName"
+Write-Host "[+] GoMesh Agent is now installed and running in interactive background!" -ForegroundColor Green
+Write-Host "    Install Path : $AgentPath"
+Write-Host "    Auto-Start   : Scheduled Task '$TaskName' (OnLogon) + HKLM Run"
+Write-Host "    Check Status : Get-Process gomesh-agent"

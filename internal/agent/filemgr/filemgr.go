@@ -6,13 +6,37 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 
 	"gomesh/internal/protocol"
 )
 
+// listWindowsDrives enumerates mounted Windows drive letters (A:\ .. Z:\)
+func listWindowsDrives() []protocol.FileEntry {
+	var drives []protocol.FileEntry
+	for c := 'A'; c <= 'Z'; c++ {
+		root := fmt.Sprintf("%c:\\", c)
+		if info, err := os.Stat(root); err == nil && info.IsDir() {
+			drives = append(drives, protocol.FileEntry{
+				Name:    fmt.Sprintf("%c:", c),
+				Path:    fmt.Sprintf("%c:/", c),
+				Size:    0,
+				Mode:    "dr-xr-xr-x",
+				ModTime: info.ModTime().UnixMilli(),
+				IsDir:   true,
+			})
+		}
+	}
+	return drives
+}
+
 // List returns the contents of a directory
 func List(targetPath string) (string, []protocol.FileEntry, error) {
+	if runtime.GOOS == "windows" && targetPath == "/" {
+		return "/", listWindowsDrives(), nil
+	}
+
 	if targetPath == "" || targetPath == "." {
 		home, err := os.UserHomeDir()
 		if err == nil && home != "" {

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math/rand"
 	"net"
 	"net/http"
 	"net/url"
@@ -22,6 +21,7 @@ import (
 	"gomesh/internal/agent/filemgr"
 	"gomesh/internal/agent/machineid"
 	"gomesh/internal/agent/pty"
+	"gomesh/internal/agent/sysmetrics"
 	"gomesh/internal/protocol"
 	"gomesh/internal/version"
 
@@ -48,10 +48,11 @@ type Client struct {
 	version     string
 	startTime   time.Time
 	mu          sync.Mutex
-	ptySessions map[string]pty.PTY
-	ptyMu       sync.Mutex
-	desktopStop chan struct{}
-	desktopMu   sync.Mutex
+	ptySessions      map[string]pty.PTY
+	ptyMu            sync.Mutex
+	desktopStop      chan struct{}
+	desktopSessionID string
+	desktopMu        sync.Mutex
 }
 
 // NewClient initializes a client with persistent configuration
@@ -295,6 +296,16 @@ func (c *Client) connectAndServe(ctx context.Context, endpoint string, isPrimary
 		return fmt.Errorf("unexpected ack response type: %s", ackEnv.Type)
 	}
 
+	rawAck, _ := json.Marshal(ackEnv.Payload)
+	var ack protocol.HelloAckPayload
+	if err := json.Unmarshal(rawAck, &ack); err != nil {
+		return fmt.Errorf("failed parsing hello ack payload: %w", err)
+	}
+	if !ack.Accepted {
+		slog.Error("agent registration rejected by server", "message", ack.Message)
+		return fmt.Errorf("registration rejected: %s", ack.Message)
+	}
+
 	slog.Info("registered successfully with GoMesh Central Server!")
 
 	// 3. Start Heartbeat Loop
@@ -313,6 +324,9 @@ func (c *Client) connectAndServe(ctx context.Context, endpoint string, isPrimary
 		}
 	}()
 
+	// Prime baseline CPU counters before first heartbeat tick
+	_, _ = sysmetrics.Sample()
+
 	// Goroutine to send heartbeats
 	go func() {
 		for {
@@ -322,15 +336,12 @@ func (c *Client) connectAndServe(ctx context.Context, endpoint string, isPrimary
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				var m runtime.MemStats
-				runtime.ReadMemStats(&m)
-				ramMB := float64(m.Alloc) / 1024 / 1024
-				cpuVal := 1.0 + rand.Float64()*3.0
+				cpuPct, ramPct := sysmetrics.Sample()
 
 				hb := protocol.HeartbeatPayload{
 					DeviceID: c.cfg.DeviceID,
-					CPUUsage: cpuVal,
-					RAMUsage: ramMB,
+					CPUUsage: cpuPct,
+					RAMUsage: ramPct,
 					Uptime:   uint64(time.Since(c.startTime).Seconds()),
 				}
 
@@ -505,7 +516,13 @@ func (c *Client) connectAndServe(ctx context.Context, endpoint string, isPrimary
 			}
 
 		case protocol.TypeDesktopStop:
-			c.stopDesktopStream()
+			raw, _ := json.Marshal(env.Payload)
+			var payload protocol.DesktopStopPayload
+			if err := json.Unmarshal(raw, &payload); err == nil {
+				c.stopDesktopStream(payload.SessionID)
+			} else {
+				c.stopDesktopStream("")
+			}
 
 		case protocol.TypeDesktopInput:
 			raw, _ := json.Marshal(env.Payload)
@@ -604,7 +621,7 @@ func (c *Client) closeAllPTY() {
 		delete(c.ptySessions, id)
 	}
 
-	c.stopDesktopStream()
+	c.stopDesktopStream("")
 }
 
 func (c *Client) startDesktopStream(conn *websocket.Conn, payload protocol.DesktopStartPayload) {
@@ -618,6 +635,8 @@ func (c *Client) startDesktopStream(conn *websocket.Conn, payload protocol.Deskt
 
 	stopChan := make(chan struct{})
 	c.desktopStop = stopChan
+	c.desktopSessionID = payload.SessionID
+	desktop.ResetFrameCache()
 
 	fps := payload.FPS
 	if fps <= 0 || fps > 30 {
@@ -674,12 +693,17 @@ func (c *Client) startDesktopStream(conn *websocket.Conn, payload protocol.Deskt
 	}()
 }
 
-func (c *Client) stopDesktopStream() {
+func (c *Client) stopDesktopStream(sessionID string) {
 	c.desktopMu.Lock()
 	defer c.desktopMu.Unlock()
+	if sessionID != "" && c.desktopSessionID != "" && c.desktopSessionID != sessionID {
+		slog.Debug("ignoring stale desktop_stop for previous session", "stop_session_id", sessionID, "active_session_id", c.desktopSessionID)
+		return
+	}
 	if c.desktopStop != nil {
 		close(c.desktopStop)
 		c.desktopStop = nil
+		c.desktopSessionID = ""
 		slog.Info("desktop stream stopped")
 	}
 }

@@ -4,6 +4,7 @@ package desktop
 
 import (
 	"syscall"
+	"unsafe"
 
 	"gomesh/internal/protocol"
 )
@@ -12,10 +13,12 @@ var (
 	user32           = syscall.NewLazyDLL("user32.dll")
 	procSetCursorPos = user32.NewProc("SetCursorPos")
 	procMouseEvent   = user32.NewProc("mouse_event")
-	procKeybdEvent   = user32.NewProc("keybd_event")
+	procSendInput    = user32.NewProc("SendInput")
 )
 
 const (
+	INPUT_KEYBOARD = 1
+
 	MOUSEEVENTF_LEFTDOWN   = 0x0002
 	MOUSEEVENTF_LEFTUP     = 0x0004
 	MOUSEEVENTF_RIGHTDOWN  = 0x0008
@@ -29,7 +32,21 @@ const (
 	KEYEVENTF_UNICODE     = 0x0004
 )
 
+// winKeyboardInput matches the Win32 INPUT union layout for keyboard events
+// on both 64-bit (sizeof = 40) and 32-bit (sizeof = 28) Windows.
+type winKeyboardInput struct {
+	inputType uint32
+	_         uint32 // padding for union alignment on 64-bit; 32-bit adjusts via Sizeof
+	wVk       uint16
+	wScan     uint16
+	dwFlags   uint32
+	time      uint32
+	dwExtra   uintptr
+	_pad      [8]byte // ensures union size matches MOUSEINPUT (24 bytes on 32-bit, 32 bytes on 64-bit)
+}
+
 var specialKeys = map[string]uintptr{
+	" ":          0x20,
 	"Enter":      0x0D,
 	"Backspace":  0x08,
 	"Tab":        0x09,
@@ -48,6 +65,32 @@ var specialKeys = map[string]uintptr{
 	"Alt":        0x12,
 	"Meta":       0x5B,
 	"CapsLock":   0x14,
+	"F1":         0x70,
+	"F2":         0x71,
+	"F3":         0x72,
+	"F4":         0x73,
+	"F5":         0x74,
+	"F6":         0x75,
+	"F7":         0x76,
+	"F8":         0x77,
+	"F9":         0x78,
+	"F10":        0x79,
+	"F11":        0x7A,
+	"F12":        0x7B,
+}
+
+func sendKeyboardInput(vk uint16, scan uint16, flags uint32) {
+	inp := winKeyboardInput{
+		inputType: INPUT_KEYBOARD,
+		wVk:       vk,
+		wScan:     scan,
+		dwFlags:   flags,
+	}
+	_, _, _ = procSendInput.Call(
+		1,
+		uintptr(unsafe.Pointer(&inp)),
+		unsafe.Sizeof(inp),
+	)
 }
 
 func injectKeyWindows(key string, isUp bool) {
@@ -55,7 +98,7 @@ func injectKeyWindows(key string, isUp bool) {
 		return
 	}
 
-	var flags uintptr
+	var flags uint32
 	if isUp {
 		flags |= KEYEVENTF_KEYUP
 	}
@@ -65,14 +108,14 @@ func injectKeyWindows(key string, isUp bool) {
 			key == "Home" || key == "End" || key == "PageUp" || key == "PageDown" || key == "Delete" || key == "Meta" {
 			flags |= KEYEVENTF_EXTENDEDKEY
 		}
-		_, _, _ = procKeybdEvent.Call(vk, 0, flags, 0)
+		sendKeyboardInput(uint16(vk), 0, flags)
 		return
 	}
 
 	runes := []rune(key)
 	if len(runes) == 1 {
 		flags |= KEYEVENTF_UNICODE
-		_, _, _ = procKeybdEvent.Call(0, uintptr(runes[0]), flags, 0)
+		sendKeyboardInput(0, uint16(runes[0]), flags)
 	}
 }
 

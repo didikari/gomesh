@@ -6,9 +6,52 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"unicode/utf8"
 
 	"gomesh/internal/protocol"
 )
+
+var darwinCliclickKeys = map[string]string{
+	" ":          "kp:space",
+	"Enter":      "kp:return",
+	"Backspace":  "kp:delete",
+	"Delete":     "kp:fwd-delete",
+	"Tab":        "kp:tab",
+	"Escape":     "kp:esc",
+	"ArrowUp":    "kp:arrow-up",
+	"ArrowDown":  "kp:arrow-down",
+	"ArrowLeft":  "kp:arrow-left",
+	"ArrowRight": "kp:arrow-right",
+	"Home":       "kp:home",
+	"End":        "kp:end",
+	"PageUp":     "kp:page-up",
+	"PageDown":   "kp:page-down",
+}
+
+var darwinKeyCodes = map[string]string{
+	" ":          "49",
+	"Enter":      "36",
+	"Backspace":  "51",
+	"Delete":     "117",
+	"Tab":        "48",
+	"Escape":     "53",
+	"ArrowUp":    "126",
+	"ArrowDown":  "125",
+	"ArrowLeft":  "123",
+	"ArrowRight": "124",
+	"Home":       "115",
+	"End":        "119",
+	"PageUp":     "116",
+	"PageDown":   "121",
+}
+
+func isModifierOnlyKey(key string) bool {
+	switch key {
+	case "Shift", "Control", "Alt", "Meta", "CapsLock", "NumLock", "ScrollLock", "OS":
+		return true
+	}
+	return false
+}
 
 func injectInput(payload protocol.DesktopInputPayload) error {
 	// 1. If cliclick is installed, it provides sub-millisecond native Quartz input injection
@@ -29,7 +72,13 @@ func injectInput(payload protocol.DesktopInputPayload) error {
 			}
 			return exec.Command(cliclickPath, fmt.Sprintf("m:%d,%d", int(payload.X), int(payload.Y)), fmt.Sprintf("w:%d", dist)).Run()
 		case "keydown":
-			if payload.Key != "" {
+			if payload.Key == "" || isModifierOnlyKey(payload.Key) {
+				return nil
+			}
+			if kp, ok := darwinCliclickKeys[payload.Key]; ok {
+				return exec.Command(cliclickPath, kp).Run()
+			}
+			if utf8.RuneCountInString(payload.Key) == 1 {
 				return exec.Command(cliclickPath, fmt.Sprintf("t:%s", payload.Key)).Run()
 			}
 		}
@@ -60,8 +109,15 @@ func injectInput(payload protocol.DesktopInputPayload) error {
 		_ = exec.Command("osascript", "-e", script).Run()
 
 	case "keydown":
-		if payload.Key != "" {
-			escaped := strings.ReplaceAll(payload.Key, `"`, `\"`)
+		if payload.Key == "" || isModifierOnlyKey(payload.Key) {
+			return nil
+		}
+		if code, ok := darwinKeyCodes[payload.Key]; ok {
+			script := fmt.Sprintf(`tell application "System Events" to key code %s`, code)
+			_ = exec.Command("osascript", "-e", script).Run()
+		} else if utf8.RuneCountInString(payload.Key) == 1 {
+			escaped := strings.ReplaceAll(payload.Key, `\`, `\\`)
+			escaped = strings.ReplaceAll(escaped, `"`, `\"`)
 			script := fmt.Sprintf(`tell application "System Events" to keystroke "%s"`, escaped)
 			_ = exec.Command("osascript", "-e", script).Run()
 		}

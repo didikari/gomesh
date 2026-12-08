@@ -26,6 +26,15 @@ var (
 	lastFrameSent  time.Time
 )
 
+// ResetFrameCache clears the frame deduplication state so a newly started desktop session
+// immediately transmits its first frame even when the screen is static.
+func ResetFrameCache() {
+	hashMu.Lock()
+	lastScreenHash = 0
+	lastFrameSent = time.Time{}
+	hashMu.Unlock()
+}
+
 // fastScreenHash samples pixels across the image buffer to detect visual changes in < 0.2ms
 func fastScreenHash(img *image.RGBA) uint64 {
 	pix := img.Pix
