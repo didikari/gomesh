@@ -5,6 +5,11 @@ let activeToken = 'default-token';
 let allDevices = [];
 let currentGroupFilter = 'ALL';
 let detectedLANHost = '';
+let serverVersion = '';
+
+function normalizeVer(v) {
+  return (v || '').trim().replace(/^v/i, '');
+}
 
 // --- ENROLLMENT TOKENS & DOWNLOAD / INSTALL SCRIPT HELPERS ---
 async function loadActiveToken() {
@@ -461,12 +466,24 @@ function renderDeviceTable() {
         </div>
       ` : `<span class="text-xs text-slate-500">-</span>`;
 
+      const needsUpdate = isOnline && serverVersion && d.agent_version &&
+        normalizeVer(d.agent_version) !== normalizeVer(serverVersion);
+
+      const updateBtn = needsUpdate
+        ? `<button onclick="updateDeviceAgent('${d.id}', '${escapeQuotes(d.hostname)}', '${escapeQuotes(d.agent_version)}')" title="Update agent dari ${escapeHtml(d.agent_version)} ke ${escapeHtml(serverVersion)}" class="p-2 sm:px-2.5 sm:py-1.5 rounded-lg bg-sky-600/15 text-sky-400 border border-sky-500/30 hover:bg-sky-600/25 text-xs font-semibold inline-flex items-center gap-1.5 transition-all"><i data-lucide="arrow-up-circle" class="w-3.5 h-3.5"></i> <span class="hidden md:inline">Update</span></button>`
+        : '';
+
+      const verBadge = d.agent_version
+        ? `<span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 ${needsUpdate ? 'text-amber-400 border-amber-500/30' : 'text-slate-500'}">${escapeHtml(d.agent_version)}</span>`
+        : '';
+
       return `
         <tr class="hover:bg-slate-900/40 transition-colors">
           <td class="py-3 px-3 sm:px-4">${statusBadge}</td>
           <td class="py-3 px-3 sm:px-4">
             <div class="font-semibold text-white text-xs sm:text-sm flex items-center gap-1.5">
               <span>${escapeHtml(d.hostname)}</span>
+              ${verBadge}
             </div>
             <div class="flex items-center gap-2 mt-0.5 text-xs text-slate-400">
               ${getOSIcon(d.os)}
@@ -500,6 +517,7 @@ function renderDeviceTable() {
           <td class="py-3.5 px-4 hidden xl:table-cell text-xs text-slate-400">${timeAgo(d.last_seen_at)}</td>
           <td class="py-3 px-3 sm:px-4 text-right">
             <div class="flex items-center justify-end gap-1 sm:gap-1.5">
+              ${updateBtn}
               <button onclick="openDesktop('${d.id}', '${escapeQuotes(d.hostname)}')" ${!isOnline ? 'disabled' : ''} class="p-2 sm:px-2.5 sm:py-1.5 rounded-lg bg-emerald-600/10 text-emerald-400 border border-emerald-500/20 hover:bg-emerald-600/20 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-semibold inline-flex items-center gap-1.5 transition-all" title="Remote Desktop">
                 <i data-lucide="layout" class="w-3.5 h-3.5"></i> <span class="hidden md:inline">Desktop</span>
               </button>
@@ -520,6 +538,30 @@ function renderDeviceTable() {
   }
 
   if (window.lucide) lucide.createIcons();
+}
+
+async function updateDeviceAgent(id, hostname, currentVer) {
+  const confirmed = await showConfirmModal({
+    title: 'Update GoMesh Agent',
+    message: `Perbarui agent di "${hostname}" dari versi ${currentVer || 'lama'} ke ${serverVersion || 'terbaru'}? Agent akan mengunduh binary baru dan restart otomatis (~3 detik).`,
+    confirmText: 'Update Sekarang',
+    cancelText: 'Batal',
+    isDanger: false,
+  });
+  if (!confirmed) return;
+
+  showToast(`Mengirim perintah update ke ${hostname}...`, 'info');
+  try {
+    const res = await fetch(`/api/devices/${id}/update`, { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || 'Gagal memulai update agent');
+    }
+    showToast(data.message || `Agent ${hostname} berhasil di-update, menunggu reconnect...`, 'success');
+    setTimeout(fetchDevices, 4000);
+  } catch (err) {
+    showToast('Update gagal: ' + err.message, 'error');
+  }
 }
 
 async function deleteDevice(id, hostname) {
@@ -549,6 +591,11 @@ async function deleteDevice(id, hostname) {
 
 // --- INITIALIZE & EVENT LISTENERS ---
 async function initDashboard() {
+  const verEl = document.getElementById('app-version');
+  if (verEl) {
+    serverVersion = (verEl.innerText || '').trim();
+  }
+
   try {
     const res = await fetch('/api/auth/me');
     if (res.status === 401) {

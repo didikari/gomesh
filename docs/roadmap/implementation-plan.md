@@ -247,6 +247,20 @@ Goal: Memperbaiki seluruh bug kritis yang ditemukan saat audit codebase pada kon
   - Mengganti telemetri CPU acak & RAM MB dengan paket `internal/agent/sysmetrics` lintas OS (`Linux /proc`, `Windows GetSystemTimes + GlobalMemoryStatusEx`, `macOS sysctl/vm_stat/ps`) dalam persen `0–100%`.
   - Merapikan tombol duplikat di navbar & banner dashboard (`openInstallModal('installer' | 'terminal')`).
 
+### Phase 15 — Safe 1-Line Server Update & 1-Click Remote Agent Self-Update [SELESAI]
+Goal: Mempermudah proses pembaruan server maupun perangkat agen yang sudah terpasang melalui satu baris perintah aman di server dan tombol Update 1-klik di dashboard.
+- [x] Safe Atomic Server Update (`scripts/install-server.sh`):
+  - Mempertahankan konfigurasi `-port` eksisting dari `/etc/systemd/system/gomesh.service` bila `-p` tidak diberikan.
+  - Mengunduh binary server baru ke file sementara `gomesh.tmp` lalu mengganti binary aktif secara atomik (`mv -f`), serta menyinkronkan seluruh paket binary agen di `/opt/gomesh/bin/` sesuai versi rilis.
+- [x] Remote Agent Self-Update Protocol & Hub RPC (`internal/protocol/messages.go`, `internal/server/hub/hub.go`, `cmd/gomesh/main.go`):
+  - Menambahkan pesan `TypeAgentUpdateReq` dan `TypeAgentUpdateResp`, metode `Hub.TriggerAgentUpdate` (timeout 90 detik), dan endpoint admin `POST /api/devices/{id}/update`.
+  - Memilih binary agen sesuai OS/arsitektur perangkat dan mengirim URL download langsung dari `ConnectedEndpoint`.
+- [x] Cross-Platform Agent Self-Updater (`internal/agent/updater.go`, `updater_unix.go`, `updater_windows.go`, `internal/agent/client.go`, `cmd/gomesh-agent/singleinstance_windows.go`):
+  - Mengunduh binary baru ke `.new`, mencadangkan binary lama ke `.old`, menukar secara atomik (dengan rollback otomatis bila gagal), dan me-restart proses secara bersih (`syscall.Exec` di Linux/macOS dan detached spawn + retry single-instance mutex di Windows).
+- [x] Dashboard Update UI & Unit Testing (`web/static/js/app.js`, `internal/agent/updater_test.go`):
+  - Menampilkan badge `agent_version` pada tabel perangkat dan tombol **Update** 1-klik otomatis saat versi agen berbeda dari versi server.
+  - Menambahkan unit test `TestSelfUpdateToPathSuccess` dan `TestSelfUpdateToPathServerErrorKeepsOriginal`.
+
 ## 4. Module Priority Table
 | Module | Priority | Why now | Dependencies |
 |---|---|---|---|
