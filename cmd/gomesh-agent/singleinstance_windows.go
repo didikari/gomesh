@@ -4,6 +4,7 @@ package main
 
 import (
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -17,23 +18,32 @@ const errAlreadyExists = 183
 
 func acquireSingleInstanceLock() (bool, func()) {
 	name, _ := syscall.UTF16PtrFromString("Global\\GoMeshAgentSingleInstanceLock")
-	ret, _, err := procCreateMutex.Call(0, 0, uintptr(unsafe.Pointer(name)))
-	if ret == 0 {
-		localName, _ := syscall.UTF16PtrFromString("Local\\GoMeshAgentSingleInstanceLock")
-		ret, _, err = procCreateMutex.Call(0, 0, uintptr(unsafe.Pointer(localName)))
+	localName, _ := syscall.UTF16PtrFromString("Local\\GoMeshAgentSingleInstanceLock")
+
+	// Retry briefly so an agent restarted by self-update waits cleanly for the previous process to exit
+	for attempt := 0; attempt < 10; attempt++ {
+		ret, _, err := procCreateMutex.Call(0, 0, uintptr(unsafe.Pointer(name)))
 		if ret == 0 {
-			return true, func() {}
+			ret, _, err = procCreateMutex.Call(0, 0, uintptr(unsafe.Pointer(localName)))
+			if ret == 0 {
+				return true, func() {}
+			}
+		}
+		if errno, ok := err.(syscall.Errno); ok && errno == errAlreadyExists {
+			syscall.CloseHandle(syscall.Handle(ret))
+			if attempt < 9 {
+				time.Sleep(250 * time.Millisecond)
+				continue
+			}
+			return false, nil
+		}
+		mutexHandle = ret
+		return true, func() {
+			if mutexHandle != 0 {
+				syscall.CloseHandle(syscall.Handle(mutexHandle))
+				mutexHandle = 0
+			}
 		}
 	}
-	if errno, ok := err.(syscall.Errno); ok && errno == errAlreadyExists {
-		syscall.CloseHandle(syscall.Handle(ret))
-		return false, nil
-	}
-	mutexHandle = ret
-	return true, func() {
-		if mutexHandle != 0 {
-			syscall.CloseHandle(syscall.Handle(mutexHandle))
-			mutexHandle = 0
-		}
-	}
+	return false, nil
 }

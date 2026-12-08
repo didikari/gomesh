@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -81,6 +82,16 @@ func checkAndSelfInstall(isService bool, foreground bool) (shouldExit bool) {
 	hideConsoleWindow()
 
 	slog.Info("self-installing agent to permanent background directory", "target", targetExe)
+
+	// Stop legacy Windows Service and terminate any running older agent instances before replacing binary
+	preStopCmd := exec.Command("sc.exe", "stop", "GoMeshAgent")
+	preStopCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+	_ = preStopCmd.Run()
+
+	killCmd := exec.Command("taskkill.exe", "/F", "/FI", fmt.Sprintf("PID ne %d", os.Getpid()), "/IM", "gomesh-agent.exe")
+	killCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+	_ = killCmd.Run()
+	time.Sleep(300 * time.Millisecond)
 
 	// Copy current executable (including baked-in configuration overlay!) to permanent target
 	if err := copyFile(execPath, targetExe); err != nil {

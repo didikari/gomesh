@@ -531,6 +531,37 @@ func (c *Client) connectAndServe(ctx context.Context, endpoint string, isPrimary
 				_ = desktop.HandleInput(payload)
 			}
 
+		case protocol.TypeAgentUpdateReq:
+			raw, _ := json.Marshal(env.Payload)
+			var req protocol.AgentUpdateReqPayload
+			if err := json.Unmarshal(raw, &req); err == nil {
+				go func(r protocol.AgentUpdateReqPayload) {
+					slog.Info("received remote self-update request", "target_version", r.TargetVersion, "download_url", r.DownloadURL)
+					execPath, err := SelfUpdate(r.DownloadURL)
+					if err != nil {
+						slog.Error("agent self-update failed", "error", err)
+						_ = c.sendEnvelope(conn, protocol.NewEnvelope(protocol.TypeAgentUpdateResp, protocol.AgentUpdateRespPayload{
+							RequestID: r.RequestID,
+							Accepted:  false,
+							Error:     err.Error(),
+						}))
+						return
+					}
+
+					_ = c.sendEnvelope(conn, protocol.NewEnvelope(protocol.TypeAgentUpdateResp, protocol.AgentUpdateRespPayload{
+						RequestID: r.RequestID,
+						Accepted:  true,
+						Message:   fmt.Sprintf("Agent diperbarui ke %s dan sedang restart...", r.TargetVersion),
+					}))
+
+					// Allow WebSocket response frame to flush before replacing process
+					time.Sleep(400 * time.Millisecond)
+					c.closeAllPTY()
+					_ = conn.Close()
+					restartSelf(execPath)
+				}(req)
+			}
+
 		default:
 			slog.Info("received server command", "type", env.Type)
 		}
