@@ -10,7 +10,7 @@ set -e
 #   curl -fsSL https://raw.githubusercontent.com/didikari/gomesh/main/scripts/install-server.sh | sudo bash -s -- -p 9000
 # ==============================================================================
 
-PORT=8080
+PORT=""
 INSTALL_DIR="/opt/gomesh"
 VERSION="latest"
 REPO="didikari/gomesh"
@@ -30,6 +30,17 @@ done
 if [ "$(id -u)" -ne 0 ]; then
     echo "[!] Error: Script instalasi ini harus dijalankan sebagai root (gunakan sudo)."
     exit 1
+fi
+
+# Pertahankan port lama jika service sudah terpasang dan user tidak mengisi -p secara eksplisit
+if [ -z "$PORT" ] && [ -f "/etc/systemd/system/gomesh.service" ]; then
+    EXISTING_PORT=$(grep -oE -- '-port [0-9]+' /etc/systemd/system/gomesh.service | awk '{print $2}' | head -n1 || true)
+    if [ -n "$EXISTING_PORT" ]; then
+        PORT="$EXISTING_PORT"
+    fi
+fi
+if [ -z "$PORT" ]; then
+    PORT=8080
 fi
 
 echo "=========================================================="
@@ -65,17 +76,25 @@ fi
 
 echo "[*] Mengunduh binary standalone GoMesh Server..."
 DOWNLOAD_SUCCESS=false
+SERVER_TMP="$INSTALL_DIR/gomesh.tmp"
+rm -f "$SERVER_TMP"
 
-if curl -sSLf "$RELEASE_URL" -o "$INSTALL_DIR/gomesh" 2>/dev/null; then
+if curl -sSLf "$RELEASE_URL" -o "$SERVER_TMP" 2>/dev/null && [ -s "$SERVER_TMP" ]; then
+    chmod +x "$SERVER_TMP"
+    mv -f "$SERVER_TMP" "$INSTALL_DIR/gomesh"
     DOWNLOAD_SUCCESS=true
     echo "[+] Berhasil mengunduh binary rilis dari GitHub Releases."
 elif [ -f "./bin/gomesh-linux" ] && [ "$ARCH" = "amd64" ]; then
     echo "[*] Menggunakan binary lokal ./bin/gomesh-linux..."
-    cp "./bin/gomesh-linux" "$INSTALL_DIR/gomesh"
+    cp "./bin/gomesh-linux" "$SERVER_TMP"
+    chmod +x "$SERVER_TMP"
+    mv -f "$SERVER_TMP" "$INSTALL_DIR/gomesh"
     DOWNLOAD_SUCCESS=true
 elif [ -f "./bin/gomesh" ]; then
     echo "[*] Menggunakan binary lokal ./bin/gomesh..."
-    cp "./bin/gomesh" "$INSTALL_DIR/gomesh"
+    cp "./bin/gomesh" "$SERVER_TMP"
+    chmod +x "$SERVER_TMP"
+    mv -f "$SERVER_TMP" "$INSTALL_DIR/gomesh"
     DOWNLOAD_SUCCESS=true
 fi
 
@@ -90,8 +109,12 @@ if [ "$DOWNLOAD_SUCCESS" = false ]; then
     if command -v go >/dev/null 2>&1; then
         echo "[*] Menggunakan Go compiler yang terpasang di sistem..."
         if curl -sSL "https://github.com/${REPO}/archive/refs/heads/main.tar.gz" | tar -C "$TEMP_BUILD_DIR" --strip-components=1 -xz 2>/dev/null; then
-            (cd "$TEMP_BUILD_DIR" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$INSTALL_DIR/gomesh" ./cmd/gomesh)
-            DOWNLOAD_SUCCESS=true
+            (cd "$TEMP_BUILD_DIR" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$SERVER_TMP" ./cmd/gomesh)
+            if [ -f "$SERVER_TMP" ]; then
+                chmod +x "$SERVER_TMP"
+                mv -f "$SERVER_TMP" "$INSTALL_DIR/gomesh"
+                DOWNLOAD_SUCCESS=true
+            fi
         fi
     else
         # Jika belum ada Go, gunakan compiler portabel sementara di /tmp (hanya untuk build, langsung dihapus)
@@ -106,8 +129,10 @@ if [ "$DOWNLOAD_SUCCESS" = false ]; then
             mkdir -p "$TEMP_BUILD_DIR/src"
             if curl -sSL "https://github.com/${REPO}/archive/refs/heads/main.tar.gz" | tar -C "$TEMP_BUILD_DIR/src" --strip-components=1 -xz 2>/dev/null; then
                 echo "[*] Mengompilasi GoMesh Server (Pure Go static binary)..."
-                (cd "$TEMP_BUILD_DIR/src" && CGO_ENABLED=0 "$TEMP_BUILD_DIR/go/bin/go" build -trimpath -ldflags="-s -w" -o "$INSTALL_DIR/gomesh" ./cmd/gomesh)
-                if [ -f "$INSTALL_DIR/gomesh" ]; then
+                (cd "$TEMP_BUILD_DIR/src" && CGO_ENABLED=0 "$TEMP_BUILD_DIR/go/bin/go" build -trimpath -ldflags="-s -w" -o "$SERVER_TMP" ./cmd/gomesh)
+                if [ -f "$SERVER_TMP" ]; then
+                    chmod +x "$SERVER_TMP"
+                    mv -f "$SERVER_TMP" "$INSTALL_DIR/gomesh"
                     DOWNLOAD_SUCCESS=true
                     echo "[+] Kompilasi berhasil! Binary siap digunakan."
                 fi
@@ -120,6 +145,7 @@ if [ "$DOWNLOAD_SUCCESS" = false ]; then
 fi
 
 if [ "$DOWNLOAD_SUCCESS" = false ]; then
+    rm -f "$SERVER_TMP"
     echo "[X] Fatal: Tidak dapat menyiapkan binary server GoMesh."
     echo "    Silakan periksa koneksi internet server Anda atau rilis di https://github.com/${REPO}/releases"
     exit 1
@@ -127,15 +153,43 @@ fi
 
 chmod +x "$INSTALL_DIR/gomesh"
 
-# 3b. Unduh paket agen untuk Web Console 1-Click Downloads
+# 3b. Unduh / perbarui paket agen secara atomik untuk Web Console 1-Click & Remote Self-Update
 mkdir -p "$INSTALL_DIR/bin"
-echo "[*] Menyiapkan paket agen (Windows, Linux, macOS) untuk Web Console..."
-AGENT_BASE_URL="https://github.com/${REPO}/releases/latest/download"
-curl -sSLf "${AGENT_BASE_URL}/gomesh-agent-windows-amd64.exe" -o "$INSTALL_DIR/bin/gomesh-agent.exe" 2>/dev/null || curl -sSLf "${AGENT_BASE_URL}/gomesh-agent.exe" -o "$INSTALL_DIR/bin/gomesh-agent.exe" 2>/dev/null || true
-curl -sSLf "${AGENT_BASE_URL}/gomesh-agent-linux-amd64" -o "$INSTALL_DIR/bin/gomesh-agent-linux" 2>/dev/null || curl -sSLf "${AGENT_BASE_URL}/gomesh-agent-linux" -o "$INSTALL_DIR/bin/gomesh-agent-linux" 2>/dev/null || true
-curl -sSLf "${AGENT_BASE_URL}/gomesh-agent-darwin-arm64" -o "$INSTALL_DIR/bin/gomesh-agent" 2>/dev/null || curl -sSLf "${AGENT_BASE_URL}/gomesh-agent" -o "$INSTALL_DIR/bin/gomesh-agent" 2>/dev/null || true
+echo "[*] Menyinkronkan paket agen (Windows, Linux, macOS) versi $VERSION..."
+if [ "$VERSION" = "latest" ]; then
+    AGENT_BASE_URL="https://github.com/${REPO}/releases/latest/download"
+else
+    AGENT_BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
+fi
+
+fetch_agent_bin() {
+    local target_name="$1"
+    local url1="$2"
+    local url2="$3"
+    local tmp_path="$INSTALL_DIR/bin/${target_name}.tmp"
+    rm -f "$tmp_path"
+    if curl -sSLf "$url1" -o "$tmp_path" 2>/dev/null && [ -s "$tmp_path" ]; then
+        mv -f "$tmp_path" "$INSTALL_DIR/bin/${target_name}"
+        return 0
+    fi
+    if [ -n "$url2" ] && curl -sSLf "$url2" -o "$tmp_path" 2>/dev/null && [ -s "$tmp_path" ]; then
+        mv -f "$tmp_path" "$INSTALL_DIR/bin/${target_name}"
+        return 0
+    fi
+    rm -f "$tmp_path"
+    return 1
+}
+
+fetch_agent_bin "gomesh-agent.exe" "${AGENT_BASE_URL}/gomesh-agent-windows-amd64.exe" "${AGENT_BASE_URL}/gomesh-agent.exe" || true
+fetch_agent_bin "gomesh-agent-linux" "${AGENT_BASE_URL}/gomesh-agent-linux-amd64" "${AGENT_BASE_URL}/gomesh-agent-linux" || true
+fetch_agent_bin "gomesh-agent-linux-arm64" "${AGENT_BASE_URL}/gomesh-agent-linux-arm64" "" || true
+fetch_agent_bin "gomesh-agent" "${AGENT_BASE_URL}/gomesh-agent-darwin-arm64" "${AGENT_BASE_URL}/gomesh-agent" || true
+fetch_agent_bin "gomesh-agent-mac-amd64" "${AGENT_BASE_URL}/gomesh-agent-darwin-amd64" "" || true
+
 [ -f "$INSTALL_DIR/bin/gomesh-agent-linux" ] && chmod +x "$INSTALL_DIR/bin/gomesh-agent-linux"
+[ -f "$INSTALL_DIR/bin/gomesh-agent-linux-arm64" ] && chmod +x "$INSTALL_DIR/bin/gomesh-agent-linux-arm64"
 [ -f "$INSTALL_DIR/bin/gomesh-agent" ] && chmod +x "$INSTALL_DIR/bin/gomesh-agent"
+[ -f "$INSTALL_DIR/bin/gomesh-agent-mac-amd64" ] && chmod +x "$INSTALL_DIR/bin/gomesh-agent-mac-amd64"
 
 # 4. Daftarkan Service systemd
 echo "[*] Mengonfigurasi systemd service (/etc/systemd/system/gomesh.service)..."

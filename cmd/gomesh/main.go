@@ -82,7 +82,7 @@ func main() {
 		Addr:         fmt.Sprintf(":%d", *port),
 		Handler:      mux,
 		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 15 * time.Second,
+		WriteTimeout: 120 * time.Second,
 		IdleTimeout:  60 * time.Second,
 	}
 
@@ -810,6 +810,72 @@ curl -sSL '%s/scripts/install-macos.sh' | bash -s -- -s '%s' -e '%s' -t '%s' -g 
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "deleted_id": id})
+	}))
+
+	// API: Trigger remote agent self-update (Admin only)
+	mux.HandleFunc("POST /api/devices/{id}/update", sm.RequireAdmin(func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		agentSess, ok := h.GetAgent(id)
+		if !ok || agentSess == nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "Perangkat sedang offline atau tidak terhubung"})
+			return
+		}
+
+		binFile := "gomesh-agent-linux"
+		switch strings.ToLower(agentSess.DeviceInfo.OS) {
+		case "windows":
+			binFile = "gomesh-agent.exe"
+		case "darwin":
+			if strings.ToLower(agentSess.DeviceInfo.Arch) == "amd64" {
+				binFile = "gomesh-agent-mac-amd64"
+			} else {
+				binFile = "gomesh-agent"
+			}
+		default:
+			if strings.ToLower(agentSess.DeviceInfo.Arch) == "arm64" {
+				binFile = "gomesh-agent-linux-arm64"
+			} else {
+				binFile = "gomesh-agent-linux"
+			}
+		}
+
+		httpBase, defWS := getServerEndpoints(r)
+		serverEP := strings.TrimSpace(agentSess.DeviceInfo.ConnectedEndpoint)
+		if serverEP == "" {
+			serverEP = defWS
+		} else if u, err := url.Parse(serverEP); err == nil && u.Host != "" {
+			scheme := "http"
+			if u.Scheme == "wss" || u.Scheme == "https" {
+				scheme = "https"
+			}
+			httpBase = fmt.Sprintf("%s://%s", scheme, u.Host)
+		}
+
+		downloadURL := fmt.Sprintf("%s/bin/%s?token=%s&group=%s&server=%s",
+			httpBase,
+			binFile,
+			url.QueryEscape(agentSess.DeviceInfo.Token),
+			url.QueryEscape(agentSess.DeviceInfo.GroupName),
+			url.QueryEscape(serverEP),
+		)
+
+		targetVer := version.Get()
+		resp, err := h.TriggerAgentUpdate(r.Context(), id, downloadURL, targetVer)
+		if err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadGateway)
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": err.Error()})
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success":        resp.Accepted,
+			"message":        resp.Message,
+			"target_version": targetVer,
+		})
 	}))
 
 	// API: List Device Groups (Protected)

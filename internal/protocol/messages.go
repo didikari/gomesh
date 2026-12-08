@@ -32,6 +32,10 @@ const (
 	TypeDesktopStop  = "desktop_stop"
 	TypeDesktopFrame = "desktop_frame"
 	TypeDesktopInput = "desktop_input"
+
+	// Remote Agent Self-Update message types
+	TypeAgentUpdateReq  = "agent_update_req"
+	TypeAgentUpdateResp = "agent_update_resp"
 )
 
 // Envelope wraps all messages exchanged over WebSocket
@@ -213,6 +217,21 @@ type DesktopInputPayload struct {
 	Button    int     `json:"button"` // 0=left, 1=middle, 2=right
 	Key       string  `json:"key,omitempty"`
 	DeltaY    float64 `json:"delta_y,omitempty"`
+}
+
+// AgentUpdateReqPayload instructs a remote agent to download a new binary and restart itself
+type AgentUpdateReqPayload struct {
+	RequestID     string `json:"request_id"`
+	DownloadURL   string `json:"download_url"`
+	TargetVersion string `json:"target_version"`
+}
+
+// AgentUpdateRespPayload confirms whether the agent downloaded and scheduled its self-update restart
+type AgentUpdateRespPayload struct {
+	RequestID string `json:"request_id"`
+	Accepted  bool   `json:"accepted"`
+	Message   string `json:"message,omitempty"`
+	Error     string `json:"error,omitempty"`
 }
 
 // NewEnvelope creates a new envelope with the current unix millisecond timestamp

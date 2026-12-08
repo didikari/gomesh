@@ -391,7 +391,7 @@ func (h *Hub) HandleAgentWS(w http.ResponseWriter, r *http.Request) {
 				h.closeTerminalSession(ptyStop.SessionID)
 			}
 
-		case protocol.TypeFileListResp, protocol.TypeFileDownloadChunk, protocol.TypeFileUploadResp, protocol.TypeFileActionResp:
+		case protocol.TypeFileListResp, protocol.TypeFileDownloadChunk, protocol.TypeFileUploadResp, protocol.TypeFileActionResp, protocol.TypeAgentUpdateResp:
 			raw, _ := json.Marshal(env.Payload)
 			var header struct {
 				RequestID string `json:"request_id"`
@@ -716,8 +716,12 @@ func (h *Hub) DisconnectDevice(deviceID string) {
 	h.deskMu.Unlock()
 }
 
-// RequestRPC sends an RPC request envelope to the specified agent and awaits the response
+// RequestRPC sends an RPC request envelope to the specified agent and awaits the response (10s timeout)
 func (h *Hub) RequestRPC(ctx context.Context, deviceID string, msgType string, payload interface{}) (protocol.Envelope, error) {
+	return h.requestRPCWithTimeout(ctx, deviceID, msgType, payload, 10*time.Second)
+}
+
+func (h *Hub) requestRPCWithTimeout(ctx context.Context, deviceID string, msgType string, payload interface{}, timeout time.Duration) (protocol.Envelope, error) {
 	h.mu.RLock()
 	agent, ok := h.agents[deviceID]
 	h.mu.RUnlock()
@@ -758,7 +762,7 @@ func (h *Hub) RequestRPC(ctx context.Context, deviceID string, msgType string, p
 		return resp, nil
 	case <-ctx.Done():
 		return protocol.Envelope{}, ctx.Err()
-	case <-time.After(10 * time.Second):
+	case <-time.After(timeout):
 		return protocol.Envelope{}, fmt.Errorf("rpc request timed out")
 	}
 }
@@ -863,6 +867,35 @@ func (h *Hub) FileAction(ctx context.Context, deviceID, action, targetPath strin
 		return fmt.Errorf("agent error: %s", resp.Error)
 	}
 	return nil
+}
+
+// TriggerAgentUpdate instructs a connected agent to download a binary update and restart
+func (h *Hub) TriggerAgentUpdate(ctx context.Context, deviceID, downloadURL, targetVersion string) (*protocol.AgentUpdateRespPayload, error) {
+	reqID := uuid.NewString()
+	req := protocol.AgentUpdateReqPayload{
+		RequestID:     reqID,
+		DownloadURL:   downloadURL,
+		TargetVersion: targetVersion,
+	}
+
+	env, err := h.requestRPCWithTimeout(ctx, deviceID, protocol.TypeAgentUpdateReq, req, 90*time.Second)
+	if err != nil {
+		return nil, err
+	}
+
+	raw, _ := json.Marshal(env.Payload)
+	var resp protocol.AgentUpdateRespPayload
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, fmt.Errorf("invalid response payload: %w", err)
+	}
+	if !resp.Accepted {
+		errMsg := resp.Error
+		if errMsg == "" {
+			errMsg = resp.Message
+		}
+		return &resp, fmt.Errorf("agent rejected update: %s", errMsg)
+	}
+	return &resp, nil
 }
 
 // isPrivateOrLoopbackIP checks if the IP address belongs to RFC 1918 private space, loopback, or internal router intranet
