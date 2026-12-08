@@ -49,38 +49,67 @@ async function generateNewToken() {
   }
 }
 
+function isPrivateOrLocalHost(rawHost) {
+  if (!rawHost) return false;
+  const hostOnly = rawHost.replace(/^https?:\/\//i, '').replace(/^wss?:\/\//i, '').split('/')[0].split(':')[0].toLowerCase();
+  if (!hostOnly) return false;
+  if (hostOnly === 'localhost' || hostOnly === '127.0.0.1' || hostOnly === '::1') return true;
+  if (hostOnly.startsWith('192.168.') || hostOnly.startsWith('10.')) return true;
+  const m = hostOnly.match(/^172\.(\d+)\./);
+  if (m) {
+    const oct = parseInt(m[1], 10);
+    if (oct >= 16 && oct <= 31) return true;
+  }
+  return false;
+}
+
 function updateInstallCommands() {
   const lanInput = document.getElementById('target-lan-input');
   const pubInput = document.getElementById('target-public-input');
   const targetGroup = (document.getElementById('target-group-input')?.value || 'Default').trim();
 
-  let lanHost = (lanInput && lanInput.value.trim()) || '';
-  let pubHost = (pubInput && pubInput.value.trim()) || '';
+  const rawLan = (lanInput && lanInput.value.trim()) || '';
+  const rawPub = (pubInput && pubInput.value.trim()) || '';
+
+  const lanExplicitSecure = /^https:\/\//i.test(rawLan) || /^wss:\/\//i.test(rawLan);
+  const pubExplicitSecure = /^https:\/\//i.test(rawPub) || /^wss:\/\//i.test(rawPub);
 
   // Clean protocol prefixes
-  lanHost = lanHost.replace(/^https?:\/\//i, '').replace(/^wss?:\/\//i, '').replace(/\/+$/, '');
-  pubHost = pubHost.replace(/^https?:\/\//i, '').replace(/^wss?:\/\//i, '').replace(/\/+$/, '');
+  const lanHost = rawLan.replace(/^https?:\/\//i, '').replace(/^wss?:\/\//i, '').replace(/\/+$/, '');
+  const pubHost = rawPub.replace(/^https?:\/\//i, '').replace(/^wss?:\/\//i, '').replace(/\/+$/, '');
 
-  function makeWS(h) {
-    if (!h) return '';
-    const isSecure = h.includes('.trycloudflare.com') || h.includes('.ngrok') || window.location.protocol === 'https:';
-    return `${isSecure ? 'wss:' : 'ws:'}//${h}/ws/agent`;
-  }
-  function makeHTTP(h) {
-    if (!h) return '';
-    const isSecure = h.includes('.trycloudflare.com') || h.includes('.ngrok') || window.location.protocol === 'https:';
-    return `${isSecure ? 'https:' : 'http:'}//${h}`;
+  function isSecureHost(h, explicitSecure) {
+    if (explicitSecure) return true;
+    if (!h) return window.location.protocol === 'https:';
+    if (isPrivateOrLocalHost(h)) return false;
+    return h.includes('.trycloudflare.com') || h.includes('.ngrok') || window.location.protocol === 'https:' || !h.includes(':');
   }
 
-  const lanWS = makeWS(lanHost);
-  const pubWS = makeWS(pubHost);
-  const lanHTTP = makeHTTP(lanHost || window.location.host);
+  function makeWS(h, explicitSecure) {
+    if (!h) return '';
+    return `${isSecureHost(h, explicitSecure) ? 'wss:' : 'ws:'}//${h}/ws/agent`;
+  }
+  function makeHTTP(h, explicitSecure) {
+    if (!h) return '';
+    return `${isSecureHost(h, explicitSecure) ? 'https:' : 'http:'}//${h}`;
+  }
+
+  const lanWS = makeWS(lanHost, lanExplicitSecure);
+  const pubWS = makeWS(pubHost, pubExplicitSecure);
+
+  const accessedPublicly = !isPrivateOrLocalHost(window.location.host);
+  const scriptHTTP = accessedPublicly
+    ? (pubHost ? makeHTTP(pubHost, pubExplicitSecure) : window.location.origin)
+    : (lanHost ? makeHTTP(lanHost, lanExplicitSecure) : window.location.origin);
 
   // Build endpoints list
   const endpointsList = [];
   if (lanWS) endpointsList.push(lanWS);
   if (pubWS) endpointsList.push(pubWS);
-  if (endpointsList.length === 0) endpointsList.push(`ws://${window.location.host}/ws/agent`);
+  if (endpointsList.length === 0) {
+    const defProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    endpointsList.push(`${defProto}//${window.location.host}/ws/agent`);
+  }
 
   const endpointsParam = encodeURIComponent(endpointsList.join(','));
   const lanParam = lanWS ? `&lan_server=${encodeURIComponent(lanWS)}` : '';
@@ -117,17 +146,18 @@ function updateInstallCommands() {
   const epsFlag = endpointsList.length > 1 ? ` -e "${endpointsList.join(',')}"` : '';
   const cmdLinux = document.getElementById('cmd-linux');
   if (cmdLinux) {
-    cmdLinux.innerText = `curl -sSL "${lanHTTP}/scripts/install-linux.sh" | sudo bash -s -- -s "${endpointsList[0]}" -t "${activeToken}" -g "${targetGroup}"${epsFlag}`;
+    cmdLinux.innerText = `curl -sSL "${scriptHTTP}/scripts/install-linux.sh" | sudo bash -s -- -s "${endpointsList[0]}" -t "${activeToken}" -g "${targetGroup}"${epsFlag}`;
   }
 
   const cmdWin = document.getElementById('cmd-windows');
   if (cmdWin) {
-    cmdWin.innerText = `powershell -ExecutionPolicy Bypass -Command "Invoke-WebRequest -Uri '${lanHTTP}/scripts/install-windows.ps1' -OutFile install.ps1; .\\install.ps1 -ServerUrl '${endpointsList[0]}' -Token '${activeToken}' -Group '${targetGroup}'"`;
+    const winEpsArg = endpointsList.length > 1 ? ` -Endpoints '${endpointsList.join(',')}'` : '';
+    cmdWin.innerText = `powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; $ps = Join-Path $env:TEMP 'install-gomesh.ps1'; Invoke-WebRequest -Uri '${scriptHTTP}/scripts/install-windows.ps1' -OutFile $ps -UseBasicParsing; & $ps -ServerUrl '${endpointsList[0]}'${winEpsArg} -Token '${activeToken}' -Group '${targetGroup}'; Remove-Item $ps -Force -ErrorAction SilentlyContinue"`;
   }
 
   const cmdMac = document.getElementById('cmd-macos');
   if (cmdMac) {
-    cmdMac.innerText = `curl -sSL "${lanHTTP}/scripts/install-macos.sh" | sudo bash -s -- -s "${endpointsList[0]}" -t "${activeToken}" -g "${targetGroup}"${epsFlag}`;
+    cmdMac.innerText = `curl -sSL "${scriptHTTP}/scripts/install-macos.sh" | sudo bash -s -- -s "${endpointsList[0]}" -t "${activeToken}" -g "${targetGroup}"${epsFlag}`;
   }
 }
 
@@ -146,9 +176,10 @@ function selectInstallTab(os) {
   if (window.lucide) lucide.createIcons();
 }
 
-async function openInstallModal() {
+async function openInstallModal(focusSection = 'installer') {
   const lanInput = document.getElementById('target-lan-input');
   const pubInput = document.getElementById('target-public-input');
+  const accessedPublicly = !isPrivateOrLocalHost(window.location.host);
 
   try {
     const res = await fetch('/api/server/network');
@@ -158,7 +189,8 @@ async function openInstallModal() {
         detectedLANHost = `${netInfo.primary_lan_ip}:${netInfo.port || 8080}`;
         const quickLan = document.getElementById('quick-lan-ip');
         if (quickLan) quickLan.innerText = detectedLANHost;
-        if (lanInput && (!lanInput.value || lanInput.value.includes('localhost') || lanInput.value.includes('127.0.0.1'))) {
+        // Only auto-fill LAN input when accessed via private/local network (never inject VPS internal IP on production!)
+        if (!accessedPublicly && lanInput && (!lanInput.value || lanInput.value.includes('localhost') || lanInput.value.includes('127.0.0.1'))) {
           lanInput.value = detectedLANHost;
         }
       }
@@ -179,20 +211,26 @@ async function openInstallModal() {
     console.warn('Network discovery error:', e);
   }
 
-  if (lanInput && !lanInput.value) {
+  if (accessedPublicly) {
+    if (pubInput && !pubInput.value) {
+      pubInput.value = window.location.host;
+    }
+  } else if (lanInput && !lanInput.value) {
     lanInput.value = window.location.host;
   }
 
-  if (pubInput && !pubInput.value) {
-    const host = window.location.host;
-    if (!host.includes('localhost') && !host.includes('127.0.0.1') && !host.startsWith('192.168.') && !host.startsWith('10.')) {
-      pubInput.value = host;
-    }
-  }
-
   updateInstallCommands();
-  document.getElementById('install-modal').classList.remove('hidden');
+  const modal = document.getElementById('install-modal');
+  modal.classList.remove('hidden');
   if (window.lucide) lucide.createIcons();
+
+  if (focusSection === 'terminal') {
+    const termSec = document.getElementById('terminal-commands-section');
+    if (termSec) termSec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } else {
+    const inner = modal.firstElementChild;
+    if (inner) inner.scrollTop = 0;
+  }
 }
 
 function selectSuggestedLAN(target) {
@@ -545,7 +583,7 @@ window.addEventListener('keydown', (e) => {
     if (desktopControlEnabled && activeDesktopWS && activeDesktopWS.readyState === WebSocket.OPEN) {
       if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
       activeDesktopWS.send(JSON.stringify({ event: 'keydown', key: e.key }));
-      if (['Tab', 'Backspace', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) {
+      if (['Tab', 'Backspace', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' ', 'Enter', 'Escape', 'Delete'].includes(e.key)) {
         e.preventDefault();
       }
       return;

@@ -148,6 +148,11 @@ function escapeQuotes(str) {
 function navigateUp() {
   if (!currentLoadedPath || currentLoadedPath === '/' || currentLoadedPath === '.') return;
   let clean = currentLoadedPath.replace(/\\/g, '/').replace(/\/+$/, '');
+  // On Windows drive root (e.g. "C:"), go up to "/" to list all available drives
+  if (/^[a-zA-Z]:$/.test(clean)) {
+    loadDir('/');
+    return;
+  }
   const parts = clean.split('/');
   parts.pop();
   let parent = parts.join('/');

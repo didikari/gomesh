@@ -41,14 +41,25 @@ function openTerminal(deviceID, hostname) {
   activeTerm.open(container);
   activeFitAddon.fit();
 
+  if (activeWS) {
+    activeWS.onopen = null;
+    activeWS.onmessage = null;
+    activeWS.onclose = null;
+    activeWS.onerror = null;
+    activeWS.close();
+    activeWS = null;
+  }
+
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const wsUrl = `${protocol}//${window.location.host}/ws/terminal?device_id=${deviceID}`;
 
-  activeWS = new WebSocket(wsUrl);
+  const ws = new WebSocket(wsUrl);
+  activeWS = ws;
 
-  activeWS.onopen = () => {
+  ws.onopen = () => {
+    if (activeWS !== ws) return;
     activeFitAddon.fit();
-    activeWS.send(JSON.stringify({
+    ws.send(JSON.stringify({
       type: 'resize',
       cols: activeTerm.cols,
       rows: activeTerm.rows
@@ -57,15 +68,18 @@ function openTerminal(deviceID, hostname) {
     if (dimLabel) dimLabel.innerText = `cols: ${activeTerm.cols}, rows: ${activeTerm.rows}`;
   };
 
-  activeWS.onmessage = (event) => {
+  ws.onmessage = (event) => {
+    if (activeWS !== ws) return;
     activeTerm.write(event.data);
   };
 
-  activeWS.onclose = () => {
+  ws.onclose = () => {
+    if (activeWS !== ws) return;
     activeTerm.write('\r\n\x1b[31;1m[GoMesh Central]: Sesi terminal berakhir atau terputus.\x1b[0m\r\n');
   };
 
-  activeWS.onerror = (err) => {
+  ws.onerror = () => {
+    if (activeWS !== ws) return;
     activeTerm.write('\r\n\x1b[31;1m[GoMesh Central]: Gagal membuka koneksi WebSocket terminal.\x1b[0m\r\n');
   };
 
@@ -82,6 +96,10 @@ function closeTerminal() {
   const modal = document.getElementById('terminal-modal');
   modal.classList.add('hidden');
   if (activeWS) {
+    activeWS.onopen = null;
+    activeWS.onmessage = null;
+    activeWS.onclose = null;
+    activeWS.onerror = null;
     activeWS.close();
     activeWS = null;
   }

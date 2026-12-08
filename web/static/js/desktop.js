@@ -46,16 +46,26 @@ function openDesktop(deviceID, hostname) {
     }
   }, 5000);
 
+  if (activeDesktopWS) {
+    activeDesktopWS.onmessage = null;
+    activeDesktopWS.onclose = null;
+    activeDesktopWS.onerror = null;
+    activeDesktopWS.close();
+    activeDesktopWS = null;
+  }
+
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const wsUrl = `${protocol}//${window.location.host}/ws/desktop?device_id=${deviceID}`;
 
-  activeDesktopWS = new WebSocket(wsUrl);
+  const ws = new WebSocket(wsUrl);
+  activeDesktopWS = ws;
 
   let frameCount = 0;
   let lastFpsCheck = Date.now();
   let currentFPS = 0;
 
-  activeDesktopWS.onmessage = (event) => {
+  ws.onmessage = (event) => {
+    if (activeDesktopWS !== ws) return;
     try {
       const frame = JSON.parse(event.data);
       if (frame && frame.data) {
@@ -107,14 +117,16 @@ function openDesktop(deviceID, hostname) {
     }
   };
 
-  activeDesktopWS.onclose = () => {
+  ws.onclose = () => {
+    if (activeDesktopWS !== ws) return;
     clearTimeout(desktopLoadingTimer);
     metrics.innerText = 'Stream disconnected';
     loading.classList.remove('hidden');
     loading.innerHTML = `<p class="text-rose-400 font-medium">Sesi Desktop Berakhir</p>`;
   };
 
-  activeDesktopWS.onerror = () => {
+  ws.onerror = () => {
+    if (activeDesktopWS !== ws) return;
     metrics.innerText = 'Stream error';
   };
 
@@ -183,16 +195,44 @@ function openDesktop(deviceID, hostname) {
     sendInput({ event: 'wheel', x: pos.x, y: pos.y, delta_y: e.deltaY });
   };
 
-  canvas.onkeydown = (e) => {
-    if (!desktopControlEnabled) return;
+  canvas.oncontextmenu = (e) => {
     e.preventDefault();
-    sendInput({ event: 'keydown', key: e.key });
+    return false;
   };
 
-  canvas.onkeyup = (e) => {
+  let lastTouchPos = null;
+  canvas.ontouchstart = (e) => {
+    if (!desktopControlEnabled || !e.touches || e.touches.length === 0) return;
+    e.preventDefault();
+    const pos = getCanvasCoordinates(e.touches[0]);
+    lastTouchPos = pos;
+    lastSentX = pos.x;
+    lastSentY = pos.y;
+    sendInput({ event: 'mousedown', x: pos.x, y: pos.y, button: 0 });
+  };
+
+  canvas.ontouchmove = (e) => {
+    if (!desktopControlEnabled || !e.touches || e.touches.length === 0) return;
+    e.preventDefault();
+    const now = Date.now();
+    if (now - lastMoveSent > 40) {
+      const pos = getCanvasCoordinates(e.touches[0]);
+      lastTouchPos = pos;
+      if (Math.abs(pos.x - lastSentX) >= 2 || Math.abs(pos.y - lastSentY) >= 2) {
+        lastMoveSent = now;
+        lastSentX = pos.x;
+        lastSentY = pos.y;
+        sendInput({ event: 'mousemove', x: pos.x, y: pos.y });
+      }
+    }
+  };
+
+  canvas.ontouchend = (e) => {
     if (!desktopControlEnabled) return;
     e.preventDefault();
-    sendInput({ event: 'keyup', key: e.key });
+    const touch = (e.changedTouches && e.changedTouches[0]) || null;
+    const pos = touch ? getCanvasCoordinates(touch) : (lastTouchPos || { x: lastSentX, y: lastSentY });
+    sendInput({ event: 'mouseup', x: pos.x, y: pos.y, button: 0 });
   };
 }
 
@@ -242,6 +282,9 @@ function closeDesktopModal() {
   const modal = document.getElementById('desktop-modal');
   modal.classList.add('hidden');
   if (activeDesktopWS) {
+    activeDesktopWS.onmessage = null;
+    activeDesktopWS.onclose = null;
+    activeDesktopWS.onerror = null;
     activeDesktopWS.close();
     activeDesktopWS = null;
   }
