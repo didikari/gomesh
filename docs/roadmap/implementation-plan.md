@@ -217,6 +217,36 @@ Goal: Menghilangkan hardcode versi statis di HTML dan API, menghubungkan nomor r
 - [x] CLI Flag `-version`:
   - Perintah `./gomesh -version` dan `./gomesh-agent -version` mencetak versi aktif aplikasi ke terminal.
 
+### Phase 14 — Comprehensive Audit Remediation (Production, Windows 11, Input, Shell, Telemetry) [SELESAI]
+Goal: Memperbaiki seluruh bug kritis yang ditemukan saat audit codebase pada koneksi production, Windows 11 agent, input remote desktop, shell terminal, file manager, telemetri, dan persistensi sesi.
+- [x] Koneksi Hub & Reconnect Reliability (`internal/server/hub/hub.go`, `internal/agent/client.go`):
+  - Memperbaiki race condition di `HandleAgentWS` `defer` cleanup agar koneksi lama yang tertutup tidak menghapus sesi baru (`h.agents[dev.ID] == session`) maupun mengubah status menjadi `offline`.
+  - Memeriksa field `HelloAckPayload.Accepted` pada `connectAndServe` agar agent benar-benar mendeteksi penolakan token dan melakukan backoff.
+- [x] Production Installer & Windows 11 Session 1 Fix (`web/static/js/app.js`, `scripts/install-windows.ps1`, `cmd/gomesh/main.go`):
+  - Memperbaiki deteksi host publik vs LAN di modal *Add Device* sehingga IP internal VPS/Docker tidak otomatis diisi ke kolom Prioritas 1 LAN saat diakses via domain publik, serta memilih protokol `ws`/`wss` dan `http`/`https` per host.
+  - Memperbaiki perintah PowerShell Windows agar menyertakan `-Endpoints` dan TLS 1.2 + `-UseBasicParsing`.
+  - Mengubah `install-windows.ps1` agar memasang Scheduled Task `OnLogon` + registry `HKLM Run` dan berjalan di sesi interaktif (**Session 1**), menggantikan Windows Service Session 0 yang memblokir screen capture & input di Windows 11.
+  - Memperbaiki installer `.bat` agar menyimpan script sementara di `%TEMP%` dan menghapusnya setelah selesai.
+- [x] Session Persistence & Secure Cookie (`internal/server/auth/session.go`, `internal/server/store/store.go`):
+  - Menambahkan tabel `sessions` di SQLite dan `SessionPersistence` pada `SessionManager` sehingga sesi admin tidak hilang saat server restart.
+  - Menambahkan `SetCookieForRequest` / `ClearCookieForRequest` agar atribut `Secure` cookie aktif otomatis saat diakses melalui HTTPS / reverse proxy.
+- [x] Remote Desktop Input Fixes (`internal/agent/desktop/input_windows.go`, `input_darwin.go`, `input_linux.go`, `web/static/js/desktop.js`, `app.js`):
+  - Windows 11: mengganti `keybd_event` dengan Win32 `SendInput` + `KEYEVENTF_UNICODE` agar pengetikan huruf/angka/simbol dan tombol khusus berfungsi penuh.
+  - Browser: menghapus listener ganda `canvas.onkeydown`/`onkeyup` (fix double-typing), memblokir menu klik kanan (`oncontextmenu`), dan menambahkan kontrol sentuh (`ontouchstart`/`ontouchmove`/`ontouchend`).
+  - macOS & Linux: memetakan tombol khusus (`Enter`, `Backspace`, `Tab`, `Escape`, `Arrow*`, dll.) dan mengabaikan modifier standalone agar tidak diketik sebagai teks literal.
+- [x] Remote Desktop Reopen & Session Isolation (`internal/agent/desktop/capture.go`, `internal/agent/client.go`, `web/static/js/desktop.js`, `web/static/js/terminal.js`, `internal/server/hub/desktop_test.go`):
+  - Mengikat `stopDesktopStream` ke `SessionID` aktif agar pesan `desktop_stop` dari sesi sebelumnya yang datang terlambat tidak mematikan stream baru.
+  - Menambahkan `desktop.ResetFrameCache()` setiap memulai sesi baru sehingga frame pertama langsung dikirim meskipun layar diam.
+  - Mengisolasi callback WebSocket lama di browser (`desktop.js` dan `terminal.js`) agar event `onclose`/`onerror` sesi lama tidak menimpa UI sesi baru.
+  - Menambahkan unit regression tests `TestRemoteDesktopReopenSession` dan `TestHubReconnectKeepsDeviceOnline`.
+- [x] Interactive Windows ConPTY Shell (`internal/agent/pty/pty_windows.go`):
+  - Mengimplementasikan Windows ConPTY (`CreatePseudoConsole`, `ResizePseudoConsole`, `ClosePseudoConsole`) menggunakan `golang.org/x/sys/windows` dengan fallback pipe tersembunyi (`HideWindow: true`).
+- [x] File Manager & Real System Telemetry (`cmd/gomesh/main.go`, `internal/agent/filemgr/filemgr.go`, `web/static/js/filemgr.js`, `internal/agent/sysmetrics/`):
+  - Memperbaiki download file agar mengambil chunk pertama sebelum mengirim HTTP 200 & header `Content-Disposition` (menghindari file kosong 0 byte saat gagal).
+  - Menambahkan enumerasi drive Windows (`A:`–`Z:`) saat path `/` dan navigasi naik dari root drive di UI File Explorer.
+  - Mengganti telemetri CPU acak & RAM MB dengan paket `internal/agent/sysmetrics` lintas OS (`Linux /proc`, `Windows GetSystemTimes + GlobalMemoryStatusEx`, `macOS sysctl/vm_stat/ps`) dalam persen `0–100%`.
+  - Merapikan tombol duplikat di navbar & banner dashboard (`openInstallModal('installer' | 'terminal')`).
+
 ## 4. Module Priority Table
 | Module | Priority | Why now | Dependencies |
 |---|---|---|---|
