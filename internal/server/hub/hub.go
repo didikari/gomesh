@@ -322,12 +322,18 @@ func (h *Hub) HandleAgentWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	defer func() {
+		var isCurrent bool
 		h.mu.Lock()
-		delete(h.agents, dev.ID)
+		if h.agents[dev.ID] == session {
+			delete(h.agents, dev.ID)
+			isCurrent = true
+		}
 		h.mu.Unlock()
 
-		h.store.SetDeviceStatus(h.ctx, dev.ID, "offline")
-		slog.Info("agent disconnected", "device_id", dev.ID, "hostname", dev.Hostname)
+		if isCurrent {
+			h.store.SetDeviceStatus(h.ctx, dev.ID, "offline")
+		}
+		slog.Info("agent disconnected", "device_id", dev.ID, "hostname", dev.Hostname, "was_current", isCurrent)
 	}()
 
 	// Reset read deadline to 40s (heartbeat every 10s)

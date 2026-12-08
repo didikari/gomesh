@@ -37,12 +37,48 @@ type Pending2FA struct {
 	ExpiresAt time.Time
 }
 
-// SessionManager manages active user sessions in memory
+// SessionPersistence defines storage hooks for persisting active sessions across server restarts
+type SessionPersistence interface {
+	SaveSession(ctx context.Context, rec store.SessionRecord) error
+	DeleteSession(ctx context.Context, sessionID string) error
+	LoadActiveSessions(ctx context.Context) ([]store.SessionRecord, error)
+}
+
+// SessionManager manages active user sessions in memory with optional durable SQLite persistence
 type SessionManager struct {
-	mu         sync.RWMutex
-	sessions   map[string]*Session
-	pending2FA map[string]*Pending2FA
-	ttl        time.Duration
+	mu          sync.RWMutex
+	sessions    map[string]*Session
+	pending2FA  map[string]*Pending2FA
+	ttl         time.Duration
+	persistence SessionPersistence
+}
+
+// SetPersistence attaches a durable store and hydrates non-expired sessions
+func (sm *SessionManager) SetPersistence(p SessionPersistence) {
+	if p == nil {
+		return
+	}
+	sm.mu.Lock()
+	sm.persistence = p
+	sm.mu.Unlock()
+
+	records, err := p.LoadActiveSessions(context.Background())
+	if err != nil {
+		return
+	}
+
+	sm.mu.Lock()
+	for _, r := range records {
+		sm.sessions[r.ID] = &Session{
+			ID:        r.ID,
+			UserID:    r.UserID,
+			Username:  r.Username,
+			Role:      r.Role,
+			CreatedAt: r.CreatedAt,
+			ExpiresAt: r.ExpiresAt,
+		}
+	}
+	sm.mu.Unlock()
 }
 
 // NewSessionManager creates a new thread-safe session manager
@@ -77,8 +113,6 @@ func generateSecureToken() string {
 // Create creates and stores a new session for a user
 func (sm *SessionManager) Create(user *store.User) *Session {
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
-
 	sessionID := generateSecureToken()
 	now := time.Now().UTC()
 	sess := &Session{
@@ -90,6 +124,19 @@ func (sm *SessionManager) Create(user *store.User) *Session {
 		ExpiresAt: now.Add(sm.ttl),
 	}
 	sm.sessions[sessionID] = sess
+	p := sm.persistence
+	sm.mu.Unlock()
+
+	if p != nil {
+		_ = p.SaveSession(context.Background(), store.SessionRecord{
+			ID:        sess.ID,
+			UserID:    sess.UserID,
+			Username:  sess.Username,
+			Role:      sess.Role,
+			CreatedAt: sess.CreatedAt,
+			ExpiresAt: sess.ExpiresAt,
+		})
+	}
 	return sess
 }
 
@@ -117,8 +164,13 @@ func (sm *SessionManager) Get(sessionID string) (*Session, bool) {
 // Revoke deletes a session
 func (sm *SessionManager) Revoke(sessionID string) {
 	sm.mu.Lock()
-	defer sm.mu.Unlock()
 	delete(sm.sessions, sessionID)
+	p := sm.persistence
+	sm.mu.Unlock()
+
+	if p != nil {
+		_ = p.DeleteSession(context.Background(), sessionID)
+	}
 }
 
 // CreatePending2FA generates a temporary token for 2FA verification (5-minute expiry)
@@ -180,20 +232,39 @@ func (sm *SessionManager) purgeExpired() {
 	}
 }
 
+// isHTTPSRequest returns true when the client connected over TLS or an HTTPS reverse proxy
+func isHTTPSRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	return r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"
+}
+
 // SetCookie writes session cookie to response
 func SetCookie(w http.ResponseWriter, sessionID string, ttl time.Duration) {
+	SetCookieForRequest(w, nil, sessionID, ttl)
+}
+
+// SetCookieForRequest writes session cookie to response with Secure flag when served over HTTPS
+func SetCookieForRequest(w http.ResponseWriter, r *http.Request, sessionID string, ttl time.Duration) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     SessionCookieName,
 		Value:    sessionID,
 		Path:     "/",
 		Expires:  time.Now().Add(ttl),
 		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
 		SameSite: http.SameSiteLaxMode,
 	})
 }
 
 // ClearCookie removes session cookie from client
 func ClearCookie(w http.ResponseWriter) {
+	ClearCookieForRequest(w, nil)
+}
+
+// ClearCookieForRequest removes session cookie from client matching request security flags
+func ClearCookieForRequest(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     SessionCookieName,
 		Value:    "",
@@ -201,6 +272,7 @@ func ClearCookie(w http.ResponseWriter) {
 		Expires:  time.Unix(0, 0),
 		MaxAge:   -1,
 		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
 		SameSite: http.SameSiteLaxMode,
 	})
 }

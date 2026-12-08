@@ -156,6 +156,17 @@ func (s *Store) migrate() error {
 	);
 
 	CREATE INDEX IF NOT EXISTS idx_audits_device ON session_audits(device_id);
+
+	CREATE TABLE IF NOT EXISTS sessions (
+		id TEXT PRIMARY KEY,
+		user_id TEXT NOT NULL,
+		username TEXT NOT NULL,
+		role TEXT NOT NULL,
+		created_at DATETIME NOT NULL,
+		expires_at DATETIME NOT NULL
+	);
+
+	CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
 	`
 	_, err := s.db.Exec(schema)
 	if err != nil {
@@ -705,6 +716,56 @@ func (s *Store) ListAudits(ctx context.Context, limit int) ([]*SessionAudit, err
 		audits = append(audits, &a)
 	}
 	return audits, nil
+}
+
+// SessionRecord represents a persisted login session row in SQLite
+type SessionRecord struct {
+	ID        string
+	UserID    string
+	Username  string
+	Role      string
+	CreatedAt time.Time
+	ExpiresAt time.Time
+}
+
+// SaveSession persists a web console session into SQLite
+func (s *Store) SaveSession(ctx context.Context, rec SessionRecord) error {
+	query := `
+	INSERT INTO sessions (id, user_id, username, role, created_at, expires_at)
+	VALUES (?, ?, ?, ?, ?, ?)
+	ON CONFLICT(id) DO UPDATE SET
+		expires_at = excluded.expires_at;
+	`
+	_, err := s.db.ExecContext(ctx, query, rec.ID, rec.UserID, rec.Username, rec.Role, rec.CreatedAt, rec.ExpiresAt)
+	return err
+}
+
+// DeleteSession removes a persisted session from SQLite
+func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
+	_, err := s.db.ExecContext(ctx, "DELETE FROM sessions WHERE id = ?;", sessionID)
+	return err
+}
+
+// LoadActiveSessions deletes expired sessions and returns all currently valid sessions
+func (s *Store) LoadActiveSessions(ctx context.Context) ([]SessionRecord, error) {
+	now := time.Now().UTC()
+	_, _ = s.db.ExecContext(ctx, "DELETE FROM sessions WHERE expires_at <= ?;", now)
+
+	rows, err := s.db.QueryContext(ctx, "SELECT id, user_id, username, role, created_at, expires_at FROM sessions WHERE expires_at > ?;", now)
+	if err != nil {
+		return nil, fmt.Errorf("failed loading active sessions: %w", err)
+	}
+	defer rows.Close()
+
+	var list []SessionRecord
+	for rows.Next() {
+		var r SessionRecord
+		if err := rows.Scan(&r.ID, &r.UserID, &r.Username, &r.Role, &r.CreatedAt, &r.ExpiresAt); err != nil {
+			return nil, err
+		}
+		list = append(list, r)
+	}
+	return list, nil
 }
 
 // Close closes the database connection cleanly

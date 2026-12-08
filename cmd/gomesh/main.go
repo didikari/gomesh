@@ -72,6 +72,7 @@ func main() {
 	}
 
 	sm := auth.NewSessionManager(24 * time.Hour)
+	sm.SetPersistence(st)
 	h := hub.New(st)
 	defer h.Stop()
 
@@ -393,10 +394,10 @@ echo Server URL : %s
 echo Endpoints  : %s
 echo Group      : %s
 echo.
-powershell -ExecutionPolicy Bypass -Command "Invoke-WebRequest -Uri '%s/scripts/install-windows.ps1' -OutFile install.ps1; .\install.ps1 -ServerUrl '%s' -Endpoints '%s' -Token '%s' -Group '%s'"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; $ps = Join-Path $env:TEMP 'install-gomesh.ps1'; Invoke-WebRequest -Uri '%s/scripts/install-windows.ps1' -OutFile $ps -UseBasicParsing; & $ps -ServerUrl '%s' -Endpoints '%s' -Token '%s' -Group '%s'; $ec = $LASTEXITCODE; Remove-Item $ps -Force -ErrorAction SilentlyContinue; exit $ec"
 if %%ERRORLEVEL%% EQU 0 (
     echo.
-    echo [+] GoMesh Agent installed and service started successfully in background!
+    echo [+] GoMesh Agent installed and started successfully in background!
 ) else (
     echo.
     echo [!] Installation failed. Please ensure you right-clicked and ran as Administrator.
@@ -512,7 +513,7 @@ curl -sSL '%s/scripts/install-macos.sh' | bash -s -- -s '%s' -e '%s' -t '%s' -g 
 		}
 
 		sess := sm.Create(user)
-		auth.SetCookie(w, sess.ID, 24*time.Hour)
+		auth.SetCookieForRequest(w, r, sess.ID, 24*time.Hour)
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{
@@ -557,7 +558,7 @@ curl -sSL '%s/scripts/install-macos.sh' | bash -s -- -s '%s' -e '%s' -t '%s' -g 
 		sm.ConsumePending2FA(req.TempToken)
 
 		sess := sm.Create(user)
-		auth.SetCookie(w, sess.ID, 24*time.Hour)
+		auth.SetCookieForRequest(w, r, sess.ID, 24*time.Hour)
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{
@@ -577,7 +578,7 @@ curl -sSL '%s/scripts/install-macos.sh' | bash -s -- -s '%s' -e '%s' -t '%s' -g 
 		if sess, ok := sm.GetSessionFromRequest(r); ok {
 			sm.Revoke(sess.ID)
 		}
-		auth.ClearCookie(w)
+		auth.ClearCookieForRequest(w, r)
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{"success": true})
 	})
@@ -864,12 +865,32 @@ curl -sSL '%s/scripts/install-macos.sh' | bash -s -- -s '%s' -e '%s' -t '%s' -g 
 			return
 		}
 
+		offset := int64(0)
+		chunkSize := 64 * 1024
+
+		// Fetch first chunk before writing download headers so errors return proper HTTP 500 instead of 0-byte files
+		firstChunk, err := h.DownloadFileChunk(r.Context(), id, filePath, offset, chunkSize)
+		if err != nil {
+			slog.Error("error initiating file download", "error", err, "path", filePath)
+			http.Error(w, fmt.Sprintf("failed reading file: %v", err), http.StatusInternalServerError)
+			return
+		}
+		firstData, err := base64.StdEncoding.DecodeString(firstChunk.Data)
+		if err != nil {
+			http.Error(w, "invalid file payload", http.StatusInternalServerError)
+			return
+		}
+
 		baseName := filepath.Base(filePath)
 		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", baseName))
 		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(firstData)
 
-		offset := int64(0)
-		chunkSize := 64 * 1024
+		if firstChunk.IsEOF || len(firstData) == 0 {
+			return
+		}
+		offset += int64(len(firstData))
+
 		for {
 			chunk, err := h.DownloadFileChunk(r.Context(), id, filePath, offset, chunkSize)
 			if err != nil {
@@ -881,7 +902,7 @@ curl -sSL '%s/scripts/install-macos.sh' | bash -s -- -s '%s' -e '%s' -t '%s' -g 
 			if err != nil {
 				return
 			}
-			w.Write(data)
+			_, _ = w.Write(data)
 
 			if chunk.IsEOF || len(data) == 0 {
 				break
